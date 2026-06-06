@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>algo // toxicity sentinel</title>
+  <meta name="description" content="Order-flow toxicity detection & trading. A TradingView Pine strategy and a Python multi-agent stack sharing identical metric definitions." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@1,500;1,700;1,900&family=Space+Mono:wght@400;700&family=Inter:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+</head>
+<body>
+
+  <!-- ===== ticker tape ===== -->
+  <div class="ticker" aria-hidden="true">
+    <div class="ticker__track" id="ticker-track">
+      {% for i in range(3) %}
+        {% for t in ticker %}
+          <span class="ticker__item">
+            <span class="ticker__label">{{ t.label }}</span>
+            <span class="ticker__value ticker__value--{{ t.delta }}">{{ t.value }}</span>
+          </span>
+        {% endfor %}
+      {% endfor %}
+    </div>
+  </div>
+
+  <!-- ===== nav ===== -->
+  <header class="nav">
+    <div class="nav__brand">algo <span class="nav__sep">//</span> <span class="nav__mark">sentinel</span></div>
+    <nav class="nav__links">
+      <a href="#instruments">INSTRUMENTS</a>
+      <a href="#metrics">METRICS</a>
+      <a href="#pipeline">PIPELINE</a>
+      <a href="#api">API</a>
+      {% set u = current_user() %}
+      {% if u %}
+      <span class="nav__user">
+        <img class="nav__avatar" src="{{ avatar_url(u, 64) }}" alt="" />
+        <span class="nav__handle">{{ u.username }}</span>
+        <a class="nav__logout" href="{{ url_for('auth.logout') }}">LOGOUT</a>
+      </span>
+      {% endif %}
+    </nav>
+  </header>
+
+  <main>
+    <!-- ===== hero ===== -->
+    <section class="hero">
+      <p class="hero__kicker">SYS_00 &nbsp;ORDER-FLOW TOXICITY DETECTION</p>
+      <h1 class="hero__title">sentinel</h1>
+      <p class="hero__sub">
+        a toxicity score flags when informed flow is likely active. two layers —
+        a TradingView pine strategy and a python multi-agent stack — share
+        identical metric definitions, so their signals reconcile.
+      </p>
+      <div class="hero__cta">
+        <a class="btn" href="#instruments">explore instruments</a>
+        <a class="btn btn--ghost" href="/api/snapshot">view sample payload</a>
+      </div>
+    </section>
+
+    <!-- ===== instruments ===== -->
+    <section class="section" id="instruments">
+      <h2 class="section__head"><span class="slash">//</span> instruments</h2>
+      <div class="cards">
+        {% for ins in instruments %}
+        <article class="card">
+          <p class="card__id">{{ ins.id }}</p>
+          <h3 class="card__name">{{ ins.name }}</h3>
+          <p class="card__kind">{{ ins.kind }}</p>
+          <p class="card__blurb">{{ ins.blurb }}</p>
+          <ul class="card__tags">
+            {% for tag in ins.tags %}<li>{{ tag }}</li>{% endfor %}
+          </ul>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+
+    <!-- ===== metrics ===== -->
+    <section class="section" id="metrics">
+      <h2 class="section__head"><span class="slash">//</span> metrics</h2>
+      <div class="table">
+        <div class="table__row table__row--head">
+          <span>signal</span><span>module</span><span>method</span>
+        </div>
+        {% for m in metrics %}
+        <div class="table__row">
+          <span class="table__name">{{ m.name }}</span>
+          <span class="table__mod">{{ m.module }}</span>
+          <span class="table__method">{{ m.method }}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </section>
+
+    <!-- ===== pipeline ===== -->
+    <section class="section" id="pipeline">
+      <h2 class="section__head"><span class="slash">//</span> pipeline</h2>
+      <p class="section__lede">an async agent graph: data in, decisions out.</p>
+      <div class="flow">
+        {% for node in pipeline %}
+        <div class="flow__node">{{ node.agent }}</div>
+        {% if node.edge %}<div class="flow__edge"><span>{{ node.edge }}</span>&rarr;</div>{% endif %}
+        {% endfor %}
+      </div>
+    </section>
+
+    <!-- ===== api ===== -->
+    <section class="section" id="api">
+      <h2 class="section__head"><span class="slash">//</span> api</h2>
+      <div class="api">
+        <ul class="api__routes">
+          <li><code>GET /health</code><span>liveness probe</span></li>
+          <li><code>GET /toxicity</code><span>latest snapshot (JSON)</span></li>
+          <li><code>GET /metrics</code><span>prometheus exposition</span></li>
+        </ul>
+        <pre class="api__code"><code>$ python -m toxicity.main selftest --toxic
+$ python -m toxicity.main simulate --steps 2000 --toxic
+
+# this site also serves a live demo payload:
+$ curl 127.0.0.1:5000/api/snapshot</code></pre>
+      </div>
+    </section>
+
+    <!-- ===== risk notice ===== -->
+    <section class="notice">
+      <p><span class="notice__tag">RISK</span> research / educational software.
+      a toxicity score indicates likely informed flow — it does not guarantee
+      profit. backtest thoroughly. never risk capital you cannot afford to lose.</p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>algo // toxicity sentinel</span>
+    <span>deterministic core · numpy + pydantic · mypy --strict clean</span>
+  </footer>
+
+  <script src="{{ url_for('static', filename='js/ticker.js') }}"></script>
+</body>
+</html>

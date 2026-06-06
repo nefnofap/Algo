@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>algo // sentinel — access denied</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@1,500;1,700;1,900&family=Space+Mono:wght@400;700&family=Inter:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+</head>
+<body class="gate">
+  <div class="gate__shell">
+    <p class="gate__kicker gate__kicker--err">ERR_403 &nbsp;NOT A MEMBER</p>
+    <h1 class="gate__title">denied</h1>
+
+    {% if user %}
+    <div class="gate__user">
+      <img src="{{ avatar_url(user, 64) }}" alt="" />
+      <div>
+        <span class="gate__user-name">{{ user.username }}</span>
+        <span class="gate__user-meta">signed in via discord</span>
+      </div>
+    </div>
+    {% endif %}
+
+    <p class="gate__sub">
+      you're signed in, but you're not a member of <span class="gate__guild">{{ guild_name }}</span>.
+      join the server, then come back and reload.
+    </p>
+
+    <div class="gate__actions">
+      <a class="btn btn--ghost" href="{{ url_for('auth.logout') }}">sign out</a>
+      <a class="btn" href="{{ url_for('auth.auth_start') }}">retry</a>
+    </div>
+  </div>
+
+  <footer class="footer footer--gate">
+    <span>algo // toxicity sentinel</span>
+    <span>members only</span>
+  </footer>
+</body>
+</html>
