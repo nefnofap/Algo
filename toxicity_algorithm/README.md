@@ -128,11 +128,34 @@ Example `/toxicity` payload:
 ## Testing
 
 ```bash
-python -m pytest                         # 112 tests
+python -m pytest                         # 115 tests
 python -m pytest --cov=toxicity --cov-report=term-missing
 mypy --strict toxicity                   # zero errors
 ruff check toxicity                      # clean
 ```
+
+## Deployment (Docker Compose)
+
+From the repository root (one level up from this package):
+
+```bash
+cp toxicity_algorithm/.env.example .env
+docker compose up --build
+```
+
+This brings up four services:
+
+| Service | Image | Role |
+|---------|-------|------|
+| `app` | built from `toxicity_algorithm/Dockerfile` | FastAPI server + agent pipeline (`toxicity.server:app`) |
+| `redis` | `redis:7-alpine` | real-time cache / cross-process buffer |
+| `postgres` | `postgres:16-alpine` | historical snapshot persistence |
+| `prometheus` | `prom/prometheus` | scrapes `app:8000/metrics` |
+
+The image is multi-stage (build wheels, run slim), runs as a non-root user, and
+declares a `/health` healthcheck. The server entrypoint (`toxicity/server.py`)
+reads `TOX_SYMBOL`, `TOX_EXCHANGE`, `TOX_EQUITY`, `REDIS_URL`, and
+`DATABASE_URL` from the environment.
 
 ## Scope honesty
 

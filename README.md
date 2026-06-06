@@ -32,8 +32,29 @@ the metric table, the HTTP API, and testing instructions.
 
 - `mypy --strict` — clean
 - `ruff check` — clean
-- `pytest` — 112 tests, **95% coverage**
+- `pytest` — 115 tests, **95% coverage**
 - Deterministic core: identical inputs produce identical outputs.
+
+## Deployment (Docker)
+
+A full stack ships via `docker-compose.yml`: the app (FastAPI + agent pipeline),
+**Redis** (cache), **Postgres** (persistence), and **Prometheus** (metrics).
+
+```bash
+cp toxicity_algorithm/.env.example .env   # edit symbol/exchange as needed
+docker compose up --build
+```
+
+| Endpoint | Purpose |
+|----------|---------|
+| http://localhost:8000/health   | liveness probe |
+| http://localhost:8000/toxicity | latest snapshot (JSON) |
+| http://localhost:8000/metrics  | Prometheus exposition |
+| http://localhost:9090          | Prometheus UI |
+
+The container runs `uvicorn toxicity.server:app`, which boots the agent pipeline
+through a FastAPI lifespan (starts on boot, stops cleanly on shutdown). Configure
+the venue/instrument via `TOX_SYMBOL` and `TOX_EXCHANGE` (`binance` or `bybit`).
 
 ## Risk notice
 

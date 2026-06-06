@@ -1,0 +1,87 @@
+# ---------------------------------------------------------------------------
+# Toxicity Sentinel — full deployment stack.
+#
+#   app        : the FastAPI server + agent pipeline (toxicity.server:app)
+#   redis      : real-time cache / cross-process buffer
+#   postgres   : historical snapshot persistence
+#   prometheus : scrapes app:8000/metrics
+#
+# Usage:
+#   cp toxicity_algorithm/.env.example .env   # then edit as needed
+#   docker compose up --build
+#
+# Endpoints once up:
+#   http://localhost:8000/health     liveness
+#   http://localhost:8000/toxicity   latest snapshot (JSON)
+#   http://localhost:8000/metrics    Prometheus exposition
+#   http://localhost:9090            Prometheus UI
+# ---------------------------------------------------------------------------
+services:
+  app:
+    build:
+      context: ./toxicity_algorithm
+      dockerfile: Dockerfile
+    image: toxicity-sentinel:latest
+    container_name: tox-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TOX_SYMBOL: ${TOX_SYMBOL:-BTCUSDT}
+      TOX_EXCHANGE: ${TOX_EXCHANGE:-binance}
+      TOX_EQUITY: ${TOX_EQUITY:-100000}
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql://sentinel:sentinel@postgres:5432/toxicity
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    container_name: tox-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: tox-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel
+      POSTGRES_DB: toxicity
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinel -d toxicity"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: tox-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      - app
+
+volumes:
+  redis-data:
+  postgres-data:
+  prometheus-data:

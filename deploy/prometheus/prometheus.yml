@@ -1,0 +1,16 @@
+# Prometheus scrape configuration for the Toxicity Sentinel stack.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "toxicity-sentinel"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["app:8000"]
+        labels:
+          service: toxicity-sentinel
+
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]

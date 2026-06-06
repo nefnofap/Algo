@@ -8,16 +8,20 @@ the app, never at package import time.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from toxicity.agents.orchestrator import Orchestrator
 
 
-def create_app(orchestrator: Orchestrator) -> Any:
+def create_app(orchestrator: Orchestrator, *, lifespan: Callable[..., Any] | None = None) -> Any:
     """Build a FastAPI app bound to a running orchestrator.
 
     Args:
         orchestrator: A constructed (ideally running) orchestrator.
+        lifespan: Optional ASGI lifespan context manager. When supplied (see
+            :mod:`toxicity.server`) the app manages the orchestrator lifecycle
+            itself, starting it on boot and stopping it on shutdown.
 
     Returns:
         A FastAPI application instance.
@@ -33,7 +37,7 @@ def create_app(orchestrator: Orchestrator) -> Any:
             "FastAPI not installed. Install with: pip install 'toxicity-algorithm[live]'"
         ) from exc
 
-    app = FastAPI(title="Toxicity Sentinel API", version="2.0.0")
+    app = FastAPI(title="Toxicity Sentinel API", version="2.0.0", lifespan=lifespan)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
