@@ -1,8 +1,10 @@
-"""Toxicity Sentinel — marketing / docs website.
+"""Toxicity Sentinel — marketing / docs website with Discord-gated access.
 
-A tiny Flask app that serves a single dark-themed landing page describing the
-Algo order-flow toxicity detection stack. Pure standard-library + Flask; no
-project imports, so it runs anywhere.
+Public routes:
+    /login, /auth/start, /auth/callback, /logout, /healthz
+
+Member-only routes (must be in the configured Discord server):
+    /, /api/snapshot
 
     python app.py            # http://127.0.0.1:5000
     PORT=8080 python app.py  # custom port
@@ -12,14 +14,30 @@ from __future__ import annotations
 
 import os
 
+from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template
 
+import auth as auth_module
+
+# Load .env BEFORE we read any config.
+load_dotenv()
+
 app = Flask(__name__)
+app.secret_key = os.environ.get(
+    "FLASK_SECRET_KEY",
+    "dev-only-do-not-use-in-prod-please-set-FLASK_SECRET_KEY",
+)
+app.register_blueprint(auth_module.bp)
+
+# Make a couple of helpers available to every template.
+app.jinja_env.globals.update(
+    current_user=auth_module.current_user,
+    avatar_url=auth_module.avatar_url,
+)
 
 
-# The metrics table mirrors toxicity_algorithm/README.md so the site and the
-# code stay reconciled. Keeping it in one place lets the template and the demo
-# API endpoint share a single source of truth.
+# ----- content (single source of truth, mirrors toxicity_algorithm/README) ----
+
 METRICS = [
     {"name": "BVC", "module": "features/bvc.py",
      "method": "Easley-Lopez de Prado-O'Hara normal-CDF buy/sell classifier"},
@@ -43,7 +61,6 @@ METRICS = [
      "method": "Renormalised weighted blend of all signals"},
 ]
 
-# Ticker symbols shown scrolling across the top of the page.
 TICKER = [
     {"label": "VPIN", "value": "0.12", "delta": "up"},
     {"label": "VPIN_z", "value": "2.30", "delta": "up"},
@@ -59,7 +76,6 @@ TICKER = [
     {"label": "THRESH", "value": "75.0", "delta": "flat"},
 ]
 
-# The agent pipeline, rendered as a flow diagram on the page.
 PIPELINE = [
     {"agent": "DataAgent", "edge": "trades"},
     {"agent": "FeatureAgent", "edge": "windows"},
@@ -104,7 +120,10 @@ SAMPLE_PAYLOAD = {
 }
 
 
+# ----- routes -----------------------------------------------------------------
+
 @app.route("/")
+@auth_module.requires_member
 def index() -> str:
     return render_template(
         "index.html",
@@ -116,9 +135,16 @@ def index() -> str:
 
 
 @app.route("/api/snapshot")
+@auth_module.requires_member
 def snapshot():
     """A static example of the stack's /toxicity payload (demo only)."""
     return jsonify(SAMPLE_PAYLOAD)
+
+
+@app.route("/healthz")
+def healthz():
+    """Public liveness probe — fine for uptime monitors."""
+    return {"status": "ok"}
 
 
 if __name__ == "__main__":

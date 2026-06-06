@@ -235,3 +235,105 @@ main { padding: 0 clamp(20px, 5vw, 70px); }
   .table__row { grid-template-columns: 1fr; gap: 4px; }
   .nav__links { gap: 14px; }
 }
+
+
+/* ===== gate (login + denied) ===== */
+.gate {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: 40px 20px;
+  position: relative;
+}
+.gate__shell {
+  width: 100%;
+  max-width: 520px;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  padding: clamp(28px, 5vw, 48px);
+}
+.gate__kicker {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.22em;
+  color: var(--muted);
+  margin-bottom: 12px;
+}
+.gate__kicker--err { color: var(--down); }
+.gate__title {
+  font-family: var(--serif);
+  font-style: italic;
+  font-weight: 900;
+  font-size: clamp(72px, 14vw, 140px);
+  line-height: 0.85;
+  letter-spacing: -0.02em;
+  margin-bottom: 18px;
+}
+.gate__sub { color: var(--dim); margin-bottom: 28px; max-width: 44ch; }
+.gate__guild { color: var(--fg); font-weight: 600; }
+.gate__small {
+  margin-top: 22px;
+  color: var(--muted);
+  font-size: 12px;
+  font-family: var(--mono);
+}
+.gate__flash {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  margin-bottom: 18px;
+}
+.gate__flash--error { color: var(--down); border-color: var(--down); }
+.gate__user {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  margin-bottom: 24px;
+}
+.gate__user img { width: 44px; height: 44px; border-radius: 50%; }
+.gate__user div { display: flex; flex-direction: column; }
+.gate__user-name { font-family: var(--mono); font-size: 14px; }
+.gate__user-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.gate__actions { display: flex; gap: 12px; flex-wrap: wrap; }
+.footer--gate {
+  position: absolute;
+  bottom: 0; left: 0; right: 0;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+
+/* discord-blurple sign-in button */
+.btn--discord {
+  background: #5865F2;
+  border-color: #5865F2;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 22px;
+}
+.btn--discord:hover { opacity: 0.9; }
+
+/* logged-in user pill in the main nav */
+.nav__user {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: clamp(14px, 2.5vw, 28px);
+  padding-left: clamp(14px, 2.5vw, 28px);
+  border-left: 1px solid var(--line);
+}
+.nav__avatar { width: 22px; height: 22px; border-radius: 50%; }
+.nav__handle { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; color: var(--dim); }
+.nav__logout {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+}
+.nav__logout:hover { color: var(--down); }

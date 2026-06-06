@@ -34,6 +34,14 @@
       <a href="#metrics">METRICS</a>
       <a href="#pipeline">PIPELINE</a>
       <a href="#api">API</a>
+      {% set u = current_user() %}
+      {% if u %}
+      <span class="nav__user">
+        <img class="nav__avatar" src="{{ avatar_url(u, 64) }}" alt="" />
+        <span class="nav__handle">{{ u.username }}</span>
+        <a class="nav__logout" href="{{ url_for('auth.logout') }}">LOGOUT</a>
+      </span>
+      {% endif %}
     </nav>
   </header>
 
