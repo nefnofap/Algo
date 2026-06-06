@@ -1,0 +1,9 @@
+yfinance>=0.2.40
+pandas>=2.0
+numpy>=1.24
+scipy>=1.10
+py_vollib>=1.0.1
+fredapi>=0.5.1
+feedparser>=6.0
+requests>=2.31
+python-dotenv>=1.0.0
