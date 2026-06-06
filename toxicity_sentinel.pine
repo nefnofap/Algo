@@ -1,0 +1,654 @@
+// ════════════════════════════════════════════════════════════════════════════
+//  TOXICITY SENTINEL — Institutional Order-Flow Toxicity Strategy (Pine v6)
+//  Phase 1 of 2:  TradingView execution layer.
+//                 Phase 2 (Python multi-agent stack) is delivered separately.
+//
+//  Design principles:
+//    1. Determinism:    calc_on_every_tick=false, process_orders_on_close=true.
+//                       Same bar-feed → same orders. No repaint after close.
+//    2. Composability:  every toxicity metric is independently testable.
+//    3. Defense-in-depth: pre-trade, post-trade, and circuit-breaker gating.
+//    4. Adaptivity:     thresholds modulate with realized vol & volume regime.
+//
+//  Pine v6 idiom note: chained conditionals use if/else if/else; multi-line
+//  ternaries are unreliable in v6 and are NEVER used here.
+// ════════════════════════════════════════════════════════════════════════════
+//@version=6
+strategy(
+     title                   = "Toxicity Sentinel — Institutional Order-Flow Toxicity",
+     shorttitle              = "TOX-SENT",
+     overlay                 = true,
+     pyramiding              = 0,
+     calc_on_every_tick      = false,
+     calc_on_order_fills     = false,
+     process_orders_on_close = true,
+     close_entries_rule      = "ANY",
+     initial_capital         = 100000,
+     default_qty_type        = strategy.percent_of_equity,
+     default_qty_value       = 1,
+     commission_type         = strategy.commission.percent,
+     commission_value        = 0.04,
+     slippage                = 2,
+     max_bars_back           = 5000,
+     max_lines_count         = 100,
+     max_labels_count        = 100,
+     max_boxes_count         = 50)
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 1 — INPUTS
+// ════════════════════════════════════════════════════════════════════════════
+GRP_VPIN  = "1 · VPIN (Lopez de Prado BVC)"
+GRP_FTI   = "2 · Flow Toxicity Index"
+GRP_OFI   = "3 · Order Flow Imbalance"
+GRP_CVD   = "4 · CVD Divergence"
+GRP_FUND  = "5 · Funding Rate Z-Score"
+GRP_LIQ   = "6 · Liquidation Cascade Proxy"
+GRP_LRG   = "7 · Large Order Detection"
+GRP_PIN   = "8 · PIN (analytical proxy)"
+GRP_TI    = "9 · Composite Toxicity Index"
+GRP_THR   = "10 · Adaptive Thresholds"
+GRP_STR   = "11 · Strategy Filters"
+GRP_RSK   = "12 · Risk Management"
+GRP_CB    = "13 · Circuit Breakers"
+GRP_EXIT  = "14 · Stops, Targets, Trailing"
+GRP_DASH  = "15 · Dashboard & Alerts"
+
+// --- VPIN ------------------------------------------------------------------
+vpin_bucket_mode = input.string("auto", "Bucket sizing", options=["auto","manual"], group=GRP_VPIN,
+     tooltip="auto = median(volume,200) × multiplier;  manual = fixed bucket size")
+vpin_bucket_mult = input.float(50.0, "Auto bucket multiplier", minval=1.0, step=1.0, group=GRP_VPIN,
+     tooltip="Bucket size = median(volume,200) × this multiplier")
+vpin_bucket_fix  = input.float(1000.0, "Manual bucket size (volume units)", minval=1.0, group=GRP_VPIN)
+vpin_n           = input.int(50, "VPIN window N (buckets)", minval=10, maxval=500, group=GRP_VPIN)
+vpin_sigma_len   = input.int(50, "BVC σ length (price-change stdev)", minval=10, group=GRP_VPIN)
+vpin_z_len       = input.int(200, "VPIN z-score length", minval=20, group=GRP_VPIN)
+
+// --- FTI -------------------------------------------------------------------
+fti_alpha = input.float(0.40, "α (VPIN weight)",   minval=0.0, maxval=1.0, step=0.05, group=GRP_FTI)
+fti_beta  = input.float(0.30, "β (spread weight)", minval=0.0, maxval=1.0, step=0.05, group=GRP_FTI)
+fti_gamma = input.float(0.30, "γ (OFI weight)",    minval=0.0, maxval=1.0, step=0.05, group=GRP_FTI)
+fti_norm_len = input.int(200, "FTI normalization length", minval=20, group=GRP_FTI)
+
+// --- OFI -------------------------------------------------------------------
+ofi_len  = input.int(20, "OFI smoothing length",   minval=1,  group=GRP_OFI)
+ofi_thr  = input.float(0.70, "OFI extreme threshold", minval=0.1, maxval=1.0, step=0.05, group=GRP_OFI)
+
+// --- CVD -------------------------------------------------------------------
+cvd_lb   = input.int(20, "CVD divergence lookback", minval=2, group=GRP_CVD)
+cvd_div_sigma_len = input.int(200, "Divergence σ length", minval=20, group=GRP_CVD)
+cvd_div_k = input.float(2.0, "Divergence k·σ threshold", minval=0.5, step=0.1, group=GRP_CVD)
+
+// --- Funding ---------------------------------------------------------------
+funding_enabled = input.bool(false, "Use funding rate z-score", group=GRP_FUND)
+funding_ticker  = input.symbol("", "Funding ticker (optional)", group=GRP_FUND,
+     tooltip="Leave blank if unavailable. Example formats vary by venue; the script silently fails to 0 if the symbol is invalid.")
+funding_tf      = input.timeframe("480", "Funding timeframe", group=GRP_FUND)
+funding_lb      = input.int(21, "Funding z lookback (periods ≈ 7d at 8H)", minval=5, group=GRP_FUND)
+funding_z_thr   = input.float(2.5, "|funding z| crowded threshold", minval=1.0, step=0.1, group=GRP_FUND)
+
+// --- Liquidation cascade ---------------------------------------------------
+liq_lb        = input.int(100, "Cascade-proxy normalization length", minval=20, group=GRP_LIQ)
+liq_ema_lb    = input.int(200, "Leverage-stretch EMA length", minval=50, group=GRP_LIQ)
+liq_stretch_k = input.float(2.0, "Stretch-from-EMA threshold (×ATR)", minval=0.5, step=0.1, group=GRP_LIQ)
+
+// --- Large order -----------------------------------------------------------
+lrg_lb     = input.int(100, "Volume sample length", minval=20, group=GRP_LRG)
+lrg_mult   = input.float(5.0, "Large = N × median(volume)", minval=2.0, step=0.5, group=GRP_LRG)
+lrg_thr    = input.float(0.10, "P(large) toxicity threshold", minval=0.01, maxval=0.5, step=0.01, group=GRP_LRG)
+
+// --- PIN proxy -------------------------------------------------------------
+pin_len   = input.int(100, "PIN flow EMA length", minval=10, group=GRP_PIN)
+pin_thr   = input.float(0.50, "PIN adverse-selection threshold", minval=0.1, maxval=1.0, step=0.05, group=GRP_PIN)
+
+// --- Composite TI weights -------------------------------------------------
+w_vpin = input.float(0.20, "TI weight: VPIN-z",     minval=0.0, step=0.05, group=GRP_TI)
+w_fti  = input.float(0.20, "TI weight: FTI",        minval=0.0, step=0.05, group=GRP_TI)
+w_ofi  = input.float(0.10, "TI weight: |OFI|",      minval=0.0, step=0.05, group=GRP_TI)
+w_pin  = input.float(0.10, "TI weight: PIN",        minval=0.0, step=0.05, group=GRP_TI)
+w_cvd  = input.float(0.10, "TI weight: CVD div",    minval=0.0, step=0.05, group=GRP_TI)
+w_fund = input.float(0.10, "TI weight: |fund-z|",   minval=0.0, step=0.05, group=GRP_TI)
+w_casc = input.float(0.10, "TI weight: cascade",    minval=0.0, step=0.05, group=GRP_TI)
+w_lord = input.float(0.10, "TI weight: large-order",minval=0.0, step=0.05, group=GRP_TI)
+
+// --- Adaptive thresholds ---------------------------------------------------
+ti_thr_base = input.float(75.0, "TI base threshold (avoid trading)", minval=40.0, maxval=99.0, step=1.0, group=GRP_THR)
+ti_thr_min  = input.float(50.0, "TI threshold floor",  minval=10.0, maxval=99.0, group=GRP_THR)
+ti_thr_max  = input.float(95.0, "TI threshold ceiling",minval=10.0, maxval=99.0, group=GRP_THR)
+adapt_vol_k = input.float(0.20, "Volatility regime weight", minval=0.0, maxval=1.0, step=0.05, group=GRP_THR)
+adapt_vlm_k = input.float(0.20, "Volume regime weight",    minval=0.0, maxval=1.0, step=0.05, group=GRP_THR)
+anomaly_z   = input.float(3.0, "Anomaly z-score (TI)", minval=1.5, step=0.1, group=GRP_THR)
+
+// --- Strategy filters ------------------------------------------------------
+ema_fast_len     = input.int(50,  "EMA fast", minval=2,  group=GRP_STR)
+ema_slow_len     = input.int(200, "EMA slow", minval=2,  group=GRP_STR)
+rsi_len          = input.int(14,  "RSI length", minval=2,group=GRP_STR)
+rsi_oversold     = input.float(35, "RSI oversold trigger",   minval=1, maxval=99, group=GRP_STR)
+rsi_overbought   = input.float(65, "RSI overbought trigger", minval=1, maxval=99, group=GRP_STR)
+require_ofi_align = input.bool(true,  "Require OFI direction alignment", group=GRP_STR)
+allow_long       = input.bool(true,  "Allow long entries", group=GRP_STR)
+allow_short      = input.bool(true,  "Allow short entries",group=GRP_STR)
+
+// --- Risk -----------------------------------------------------------------
+risk_per_trade_pct = input.float(0.50, "Risk per trade (% equity)", minval=0.05, maxval=5.0, step=0.05, group=GRP_RSK)
+max_position_pct   = input.float(10.0, "Max position notional (% equity)", minval=1.0, step=1.0, group=GRP_RSK)
+max_leverage       = input.float(3.0,  "Max gross leverage",  minval=1.0, step=0.5, group=GRP_RSK)
+max_daily_loss_pct = input.float(5.0,  "Daily loss kill (% equity)", minval=0.5, step=0.5, group=GRP_RSK)
+
+// --- Circuit breakers -----------------------------------------------------
+cb_consec_max     = input.int(3,   "Consecutive losses → suspend", minval=1, group=GRP_CB)
+cb_persist_bars   = input.int(5,   "TI≥90 streak (bars) → suspend", minval=1, group=GRP_CB)
+cb_persist_thr    = input.float(90.0,"Persistence TI threshold", minval=70.0, maxval=99.0, group=GRP_CB)
+cb_suspend_bars   = input.int(20,  "Suspend duration (bars)",    minval=1, group=GRP_CB)
+
+// --- Stops & exits --------------------------------------------------------
+sl_atr_mult    = input.float(2.0, "Stop-loss ATR mult",  minval=0.25, step=0.1, group=GRP_EXIT)
+tp_atr_mult    = input.float(4.0, "Take-profit ATR mult",minval=0.25, step=0.1, group=GRP_EXIT)
+trail_atr_mult = input.float(1.5, "Trailing ATR mult",   minval=0.25, step=0.1, group=GRP_EXIT)
+atr_len        = input.int(14, "ATR length", minval=2, group=GRP_EXIT)
+
+// --- Dashboard ------------------------------------------------------------
+dash_show     = input.bool(true,  "Show dashboard",            group=GRP_DASH)
+dash_pos_str  = input.string("top_right", "Position",
+     options=["top_left","top_right","middle_right","bottom_right","bottom_left"], group=GRP_DASH)
+plot_ti_pane  = input.bool(true,  "Plot Toxicity Index pane",  group=GRP_DASH)
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 2 — UTILITIES
+// ════════════════════════════════════════════════════════════════════════════
+
+// Standard normal CDF (Abramowitz & Stegun 26.2.17), max abs error ~7.5e-8.
+phi(float x) =>
+    a1 =  0.254829592
+    a2 = -0.284496736
+    a3 =  1.421413741
+    a4 = -1.453152027
+    a5 =  1.061405429
+    p_ =  0.3275911
+    sgn = x < 0.0 ? -1.0 : 1.0
+    ax  = math.abs(x) / math.sqrt(2.0)
+    t   = 1.0 / (1.0 + p_ * ax)
+    y   = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * math.exp(-ax * ax)
+    0.5 * (1.0 + sgn * y)
+
+// Rolling z-score, robust to zero-variance windows.
+zscore(float src, int len) =>
+    m = ta.sma(src, len)
+    s = ta.stdev(src, len)
+    s == 0.0 or na(s) ? 0.0 : (src - m) / s
+
+// 0..1 min-max normalization over a rolling window.
+norm01(float src, int len) =>
+    lo  = ta.lowest(src, len)
+    hi  = ta.highest(src, len)
+    rng = hi - lo
+    rng == 0.0 or na(rng) ? 0.5 : (src - lo) / rng
+
+// Hard clip helper.
+clip01(float x) =>
+    math.max(0.0, math.min(1.0, x))
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 3 — BULK VOLUME CLASSIFICATION (BVC)
+//   Per-bar buy/sell volume estimate à la Easley/Lopez de Prado/O'Hara (2012):
+//     V_buy = V · Φ( ΔP / σ_ΔP ),  V_sell = V − V_buy
+// ════════════════════════════════════════════════════════════════════════════
+dp        = ta.change(close)
+dp_sigma  = ta.stdev(dp, vpin_sigma_len)
+dp_norm   = (na(dp_sigma) or dp_sigma == 0.0) ? 0.0 : dp / dp_sigma
+buy_share = phi(dp_norm)
+sell_share= 1.0 - buy_share
+buy_vol   = volume * buy_share
+sell_vol  = volume * sell_share
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 4 — VPIN  (volume-bucket synchronized PIN)
+// ════════════════════════════════════════════════════════════════════════════
+vol_med200       = ta.percentile_linear_interpolation(volume, 200, 50)
+vol_med200_safe  = nz(vol_med200, vpin_bucket_fix)
+bucket_v_proposed = vpin_bucket_mode == "auto" ? math.max(1.0, vol_med200_safe * vpin_bucket_mult) : vpin_bucket_fix
+
+var float bucket_buy      = 0.0
+var float bucket_sell     = 0.0
+var float bucket_acc      = 0.0
+var float bucket_v_active = 0.0   // pinned for the life of the current bucket
+var array<float> bucket_imb = array.new<float>()
+
+// Snapshot bucket size only when starting a fresh bucket — keeps the
+// imbalance ratio internally consistent even when median(volume) drifts.
+if bucket_v_active <= 0.0 or bucket_acc <= 0.0
+    bucket_v_active := bucket_v_proposed
+
+remaining = nz(volume, 0.0)
+// While-loop handles bars whose volume spans multiple buckets. With
+// bucket sized to ~50× median, this typically iterates 0–2 times.
+loop_guard = 0
+while remaining > 0.0 and loop_guard < 100
+    loop_guard  += 1
+    fillable    = math.min(remaining, bucket_v_active - bucket_acc)
+    bucket_buy  += fillable * buy_share
+    bucket_sell += fillable * sell_share
+    bucket_acc  += fillable
+    remaining   -= fillable
+    if bucket_acc >= bucket_v_active - 1e-9
+        imb = math.abs(bucket_buy - bucket_sell) / bucket_v_active
+        array.push(bucket_imb, imb)
+        if array.size(bucket_imb) > vpin_n
+            array.shift(bucket_imb)
+        bucket_buy      := 0.0
+        bucket_sell     := 0.0
+        bucket_acc      := 0.0
+        bucket_v_active := bucket_v_proposed   // re-snapshot for next bucket
+
+vpin = array.size(bucket_imb) > 0 ? array.avg(bucket_imb) : 0.0
+vpin_z_raw = zscore(vpin, vpin_z_len)
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 5 — ORDER FLOW IMBALANCE (OFI)
+//   Per-bar  OFI = (V_buy − V_sell) / (V_buy + V_sell)  ∈ [−1, +1]
+// ════════════════════════════════════════════════════════════════════════════
+ofi_bar    = (buy_vol - sell_vol) / math.max(buy_vol + sell_vol, 1e-9)
+ofi_smooth = ta.ema(ofi_bar, ofi_len)
+ofi_extreme = math.abs(ofi_smooth) > ofi_thr
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 6 — FLOW TOXICITY INDEX (FTI)
+//   FTI = 100 · ( α·VPIN_n + β·SPREAD_n + γ·|OFI| ),  components ∈ [0,1]
+// ════════════════════════════════════════════════════════════════════════════
+spread_proxy = (high - low) / math.max(close, 1e-9)
+spread_n     = norm01(spread_proxy, fti_norm_len)
+vpin_n_norm  = clip01(vpin / 0.30)               // VPIN typically saturates near 0.30
+ofi_n_norm   = clip01(math.abs(ofi_smooth))
+w_fti_total  = math.max(fti_alpha + fti_beta + fti_gamma, 1e-9)
+fti = 100.0 * (fti_alpha * vpin_n_norm + fti_beta * spread_n + fti_gamma * ofi_n_norm) / w_fti_total
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 7 — CVD AND DIVERGENCE
+// ════════════════════════════════════════════════════════════════════════════
+cvd          = ta.cum(buy_vol - sell_vol)
+delta_cvd    = cvd   - cvd[cvd_lb]
+delta_price  = close - close[cvd_lb]
+sgn_cvd      = math.sign(delta_cvd)
+sgn_price    = math.sign(delta_price)
+cvd_change_sigma = ta.stdev(ta.change(cvd, cvd_lb), cvd_div_sigma_len)
+float div_magnitude = 0.0
+if sgn_cvd != sgn_price
+    div_magnitude := math.abs(delta_cvd) / math.max(cvd_change_sigma, 1e-9)
+cvd_div_thresh = cvd_div_k
+cvd_divergent  = div_magnitude > cvd_div_thresh
+cvd_div_norm   = clip01(div_magnitude / 3.0)     // saturate at 3σ for TI weighting
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 8 — FUNDING RATE Z-SCORE  (optional; silently 0 if unavailable)
+// ════════════════════════════════════════════════════════════════════════════
+// request.security is called unconditionally at top scope (Pine recommendation);
+// we gate USAGE of the result via the funding_enabled flag.
+funding_ticker_use = funding_ticker == "" ? syminfo.tickerid : funding_ticker
+fund_raw_sec = request.security(funding_ticker_use, funding_tf, close, ignore_invalid_symbol=true)
+float fund_raw = na
+if funding_enabled and funding_ticker != ""
+    fund_raw := fund_raw_sec
+fund_z   = na(fund_raw) ? 0.0 : zscore(fund_raw, funding_lb)
+fund_crowded = math.abs(fund_z) > funding_z_thr
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 9 — LIQUIDATION CASCADE PROXY
+//   No native liquidation feed in Pine. We approximate cascade pressure as the
+//   conjunction of (a) range spike, (b) volume spike, (c) leverage stretch
+//   from the long-EMA mean — empirically the regime where forced-flow chains
+//   ignite. Squashed to (0,1) via x/(1+x).
+// ════════════════════════════════════════════════════════════════════════════
+atr_v   = ta.atr(atr_len)
+range_  = high - low
+range_z = (range_ - ta.sma(range_, liq_lb)) / math.max(ta.stdev(range_, liq_lb), 1e-9)
+vol_z   = (volume - ta.sma(volume, liq_lb)) / math.max(ta.stdev(volume, liq_lb), 1e-9)
+ema_anchor = ta.ema(close, liq_ema_lb)
+stretch    = math.abs(close - ema_anchor) / math.max(atr_v, 1e-9)
+cascade_raw = math.max(range_z, 0.0) * math.max(vol_z, 0.0) * math.max(stretch - liq_stretch_k, 0.0)
+cascade = cascade_raw / (1.0 + cascade_raw)
+cascade_high = cascade > 0.30
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 10 — LARGE ORDER TOXICITY
+// ════════════════════════════════════════════════════════════════════════════
+vol_med = ta.percentile_linear_interpolation(volume, lrg_lb, 50)
+large_flag = volume > lrg_mult * math.max(vol_med, 1e-9)
+p_large    = ta.sma(large_flag ? 1.0 : 0.0, lrg_lb)
+p_large_high = p_large > lrg_thr
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 11 — PIN ANALYTICAL PROXY
+//   Pine cannot run MCMC; we use the closed-form persistent-imbalance ratio:
+//     PIN ≈ |EMA(V_buy − V_sell, N)| / EMA(V_buy + V_sell, N)
+//   This is the steady-state expectation of the EHO model when α/β/δ are
+//   stationary; it tracks adverse-selection regimes without solving the MLE.
+// ════════════════════════════════════════════════════════════════════════════
+pin_num = math.abs(ta.ema(buy_vol - sell_vol, pin_len))
+pin_den = ta.ema(buy_vol + sell_vol, pin_len)
+pin_v   = pin_den == 0.0 ? 0.0 : pin_num / pin_den
+pin_high = pin_v > pin_thr
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 12 — COMPOSITE TOXICITY INDEX (TI)
+//   All components rescaled to [0,1] so weights are interpretable as shares.
+// ════════════════════════════════════════════════════════════════════════════
+c_vpin = clip01(math.max(vpin_z_raw, 0.0) / 3.0)
+c_fti  = clip01(fti / 100.0)
+c_ofi  = clip01(math.abs(ofi_smooth))
+c_pin  = clip01(pin_v)
+c_cvd  = cvd_div_norm
+c_fund = clip01(math.abs(fund_z) / 3.0)
+c_casc = clip01(cascade)
+c_lord = clip01(p_large / math.max(lrg_thr * 2.0, 0.02))
+
+w_total_ti = w_vpin + w_fti + w_ofi + w_pin + w_cvd + w_fund + w_casc + w_lord
+ti = 100.0 * ( w_vpin * c_vpin + w_fti * c_fti + w_ofi * c_ofi + w_pin * c_pin +
+               w_cvd  * c_cvd  + w_fund * c_fund + w_casc * c_casc + w_lord * c_lord
+             ) / math.max(w_total_ti, 1e-9)
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 13 — ADAPTIVE THRESHOLD & ANOMALY
+// ════════════════════════════════════════════════════════════════════════════
+vol_regime  = atr_v / math.max(ta.sma(atr_v, 200), 1e-9)
+vlm_regime  = ta.sma(volume, 20) / math.max(ta.sma(volume, 200), 1e-9)
+ti_thr_adaptive_raw = ti_thr_base * (1.0 + adapt_vol_k * (vol_regime - 1.0)
+                                          + adapt_vlm_k * (vlm_regime - 1.0))
+ti_thr_adaptive = math.max(ti_thr_min, math.min(ti_thr_max, ti_thr_adaptive_raw))
+
+ti_z   = zscore(ti, 200)
+anomaly = ti_z > anomaly_z
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 14 — RISK STATE (daily PnL, consecutive losses, persistence)
+// ════════════════════════════════════════════════════════════════════════════
+var float daily_start_equity = na
+new_day = ta.change(time("1D")) != 0
+if new_day or na(daily_start_equity)
+    daily_start_equity := strategy.equity
+float daily_pnl_pct = 0.0
+if not na(daily_start_equity) and daily_start_equity != 0.0
+    daily_pnl_pct := (strategy.equity - daily_start_equity) / daily_start_equity * 100.0
+daily_loss_block = daily_pnl_pct <= -max_daily_loss_pct
+
+var int consec_losses = 0
+if strategy.closedtrades > nz(strategy.closedtrades[1])
+    last_idx    = strategy.closedtrades - 1
+    last_profit = strategy.closedtrades.profit(last_idx)
+    if last_profit < 0.0
+        consec_losses := consec_losses + 1
+    else
+        consec_losses := 0
+
+var int tox_streak = 0
+if ti >= cb_persist_thr
+    tox_streak := tox_streak + 1
+else
+    tox_streak := 0
+
+var int suspend_until_bar = 0
+trip_consec   = consec_losses >= cb_consec_max
+trip_persist  = tox_streak    >= cb_persist_bars
+if trip_consec or trip_persist
+    suspend_until_bar := bar_index + cb_suspend_bars
+    consec_losses := 0   // reset so we don't re-trip every bar
+    tox_streak    := 0
+suspended = bar_index < suspend_until_bar
+
+// Position size cap (% equity) and leverage cap, applied at sizing time.
+position_notional = math.abs(strategy.position_size) * close
+position_pct      = strategy.equity == 0.0 ? 0.0 : position_notional / strategy.equity * 100.0
+leverage_now      = strategy.equity == 0.0 ? 0.0 : position_notional / strategy.equity
+position_limit_ok = position_pct <= max_position_pct
+leverage_ok       = leverage_now <= max_leverage
+
+// Aggregate pre-trade gate.
+trade_block = suspended or daily_loss_block or anomaly or ti >= ti_thr_adaptive
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 15 — DIRECTIONAL ALPHA (trend-pullback, toxicity-gated)
+// ════════════════════════════════════════════════════════════════════════════
+ema_fast_v = ta.ema(close, ema_fast_len)
+ema_slow_v = ta.ema(close, ema_slow_len)
+rsi_v      = ta.rsi(close, rsi_len)
+
+trend_up   = ema_fast_v > ema_slow_v and close > ema_slow_v
+trend_dn   = ema_fast_v < ema_slow_v and close < ema_slow_v
+
+long_trigger  = ta.crossover(rsi_v, rsi_oversold)
+short_trigger = ta.crossunder(rsi_v, rsi_overbought)
+
+ofi_long_ok  = not require_ofi_align or ofi_smooth > 0.0
+ofi_short_ok = not require_ofi_align or ofi_smooth < 0.0
+
+go_long  = allow_long  and not trade_block and trend_up and long_trigger  and ofi_long_ok
+go_short = allow_short and not trade_block and trend_dn and short_trigger and ofi_short_ok
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 16 — POSITION SIZING (volatility-targeted, equity-risk capped)
+// ════════════════════════════════════════════════════════════════════════════
+risk_per_unit = sl_atr_mult * atr_v
+risk_dollars  = strategy.equity * risk_per_trade_pct / 100.0
+qty_units_raw = risk_per_unit > 0.0 ? risk_dollars / risk_per_unit : 0.0
+
+// Cap by max position notional and gross leverage.
+max_qty_by_pct = (strategy.equity * max_position_pct / 100.0) / math.max(close, 1e-9)
+max_qty_by_lev = (strategy.equity * max_leverage)            / math.max(close, 1e-9)
+qty_units = math.max(0.0, math.min(qty_units_raw, math.min(max_qty_by_pct, max_qty_by_lev)))
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 17 — ENTRIES & EXITS  (ATR stop / target / trailing)
+// ════════════════════════════════════════════════════════════════════════════
+if go_long and strategy.position_size <= 0
+    strategy.entry("L", strategy.long, qty=qty_units)
+if go_short and strategy.position_size >= 0
+    strategy.entry("S", strategy.short, qty=qty_units)
+
+// Trail state — high-water/low-water from entry.
+var float trail_long  = na
+var float trail_short = na
+
+if strategy.position_size > 0
+    if strategy.position_size[1] <= 0
+        trail_long := strategy.position_avg_price - sl_atr_mult * atr_v
+    else
+        candidate = high - trail_atr_mult * atr_v
+        trail_long := math.max(nz(trail_long, candidate), candidate)
+    tp_long = strategy.position_avg_price + tp_atr_mult * atr_v
+    strategy.exit("XL", from_entry="L", stop=trail_long, limit=tp_long)
+else
+    trail_long := na
+
+if strategy.position_size < 0
+    if strategy.position_size[1] >= 0
+        trail_short := strategy.position_avg_price + sl_atr_mult * atr_v
+    else
+        candidate = low + trail_atr_mult * atr_v
+        trail_short := math.min(nz(trail_short, candidate), candidate)
+    tp_short = strategy.position_avg_price - tp_atr_mult * atr_v
+    strategy.exit("XS", from_entry="S", stop=trail_short, limit=tp_short)
+else
+    trail_short := na
+
+// Hard kill: if blocked while in position (e.g. daily loss tripped), flatten.
+if (daily_loss_block or anomaly) and strategy.position_size != 0
+    strategy.close_all(comment="RISK_KILL")
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 18 — RECOMMENDATION LABEL
+// ════════════════════════════════════════════════════════════════════════════
+recommendation = "OK"
+rec_color = color.green
+if trade_block
+    recommendation := "AVOID"
+    rec_color := color.red
+else if ti >= ti_thr_adaptive * 0.85
+    recommendation := "CAUTION"
+    rec_color := color.orange
+else if go_long
+    recommendation := "BUY"
+    rec_color := color.lime
+else if go_short
+    recommendation := "SELL"
+    rec_color := color.fuchsia
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 19 — DASHBOARD
+// ════════════════════════════════════════════════════════════════════════════
+var table dash = table.new(dash_pos_str, 3, 16, border_width=1, frame_color=color.new(color.gray, 60), frame_width=1)
+
+f_ti_color(float v) =>
+    c = color.green
+    if v >= ti_thr_adaptive
+        c := color.red
+    else if v >= ti_thr_adaptive * 0.7
+        c := color.orange
+    c
+
+f_bool_color(bool b) =>
+    b ? color.red : color.green
+
+f_bool_text(bool b) =>
+    b ? "TRIP" : "ok"
+
+if dash_show and barstate.islast
+    hdr_bg = color.new(color.navy, 0)
+    odd_bg = color.new(color.gray, 90)
+    eve_bg = color.new(color.gray, 80)
+
+    // Row 0 — header
+    table.cell(dash, 0, 0, "TOXICITY SENTINEL",         bgcolor=hdr_bg, text_color=color.white, text_size=size.normal)
+    table.cell(dash, 1, 0, str.tostring(ti, "#0.0") + " /100", bgcolor=hdr_bg, text_color=f_ti_color(ti), text_size=size.normal)
+    table.cell(dash, 2, 0, recommendation,              bgcolor=hdr_bg, text_color=rec_color, text_size=size.normal)
+
+    // Row 1 — VPIN
+    table.cell(dash, 0, 1, "VPIN",        bgcolor=odd_bg, text_color=color.silver)
+    table.cell(dash, 1, 1, str.tostring(vpin, "#0.0000"), bgcolor=odd_bg, text_color=color.white)
+    table.cell(dash, 2, 1, str.tostring(vpin_z_raw, "#0.00") + "σ", bgcolor=odd_bg,
+         text_color = vpin_z_raw > 2.0 ? color.red : color.silver)
+
+    // Row 2 — FTI
+    table.cell(dash, 0, 2, "FTI",         bgcolor=eve_bg, text_color=color.silver)
+    table.cell(dash, 1, 2, str.tostring(fti, "#0.0"), bgcolor=eve_bg, text_color=color.white)
+    table.cell(dash, 2, 2, fti > 75.0 ? "HOT" : "—", bgcolor=eve_bg,
+         text_color = fti > 75.0 ? color.red : color.silver)
+
+    // Row 3 — OFI
+    table.cell(dash, 0, 3, "OFI (smoothed)", bgcolor=odd_bg, text_color=color.silver)
+    table.cell(dash, 1, 3, str.tostring(ofi_smooth, "+0.000;-0.000"), bgcolor=odd_bg, text_color=color.white)
+    ofi_dir_txt = ofi_smooth > 0.0 ? "BID" : ofi_smooth < 0.0 ? "ASK" : "—"
+    table.cell(dash, 2, 3, ofi_dir_txt + (ofi_extreme ? "★" : ""), bgcolor=odd_bg,
+         text_color = ofi_extreme ? color.red : color.silver)
+
+    // Row 4 — PIN
+    table.cell(dash, 0, 4, "PIN proxy",   bgcolor=eve_bg, text_color=color.silver)
+    table.cell(dash, 1, 4, str.tostring(pin_v, "#0.000"), bgcolor=eve_bg, text_color=color.white)
+    table.cell(dash, 2, 4, pin_high ? "HOT" : "—", bgcolor=eve_bg,
+         text_color = pin_high ? color.red : color.silver)
+
+    // Row 5 — CVD divergence
+    table.cell(dash, 0, 5, "CVD Δ", bgcolor=odd_bg, text_color=color.silver)
+    table.cell(dash, 1, 5, str.tostring(div_magnitude, "#0.00") + "σ", bgcolor=odd_bg, text_color=color.white)
+    table.cell(dash, 2, 5, cvd_divergent ? "DIVERGE" : "—", bgcolor=odd_bg,
+         text_color = cvd_divergent ? color.red : color.silver)
+
+    // Row 6 — Funding z
+    table.cell(dash, 0, 6, "Fund z", bgcolor=eve_bg, text_color=color.silver)
+    table.cell(dash, 1, 6, funding_enabled ? str.tostring(fund_z, "+0.00;-0.00") : "off", bgcolor=eve_bg, text_color=color.white)
+    table.cell(dash, 2, 6, fund_crowded ? "CROWDED" : "—", bgcolor=eve_bg,
+         text_color = fund_crowded ? color.red : color.silver)
+
+    // Row 7 — Cascade
+    table.cell(dash, 0, 7, "Cascade", bgcolor=odd_bg, text_color=color.silver)
+    table.cell(dash, 1, 7, str.tostring(cascade, "#0.000"), bgcolor=odd_bg, text_color=color.white)
+    table.cell(dash, 2, 7, cascade_high ? "RISK" : "—", bgcolor=odd_bg,
+         text_color = cascade_high ? color.red : color.silver)
+
+    // Row 8 — P(large)
+    table.cell(dash, 0, 8, "P(large)", bgcolor=eve_bg, text_color=color.silver)
+    table.cell(dash, 1, 8, str.tostring(p_large, "#0.000"), bgcolor=eve_bg, text_color=color.white)
+    table.cell(dash, 2, 8, p_large_high ? "CONC" : "—", bgcolor=eve_bg,
+         text_color = p_large_high ? color.red : color.silver)
+
+    // Row 9 — Adaptive threshold
+    table.cell(dash, 0, 9, "TI threshold", bgcolor=odd_bg, text_color=color.silver)
+    table.cell(dash, 1, 9, str.tostring(ti_thr_adaptive, "#0.0"), bgcolor=odd_bg, text_color=color.white)
+    table.cell(dash, 2, 9, "base " + str.tostring(ti_thr_base, "#0"), bgcolor=odd_bg, text_color=color.silver)
+
+    // Row 10 — Anomaly
+    table.cell(dash, 0,10, "Anomaly", bgcolor=eve_bg, text_color=color.silver)
+    table.cell(dash, 1,10, str.tostring(ti_z, "#0.00") + "σ", bgcolor=eve_bg, text_color=color.white)
+    table.cell(dash, 2,10, anomaly ? "ALERT" : "—", bgcolor=eve_bg,
+         text_color = anomaly ? color.red : color.silver)
+
+    // Row 11 — Daily PnL
+    table.cell(dash, 0,11, "Daily PnL", bgcolor=odd_bg, text_color=color.silver)
+    table.cell(dash, 1,11, str.tostring(daily_pnl_pct, "+0.00;-0.00") + "%", bgcolor=odd_bg,
+         text_color = daily_pnl_pct < 0.0 ? color.red : color.lime)
+    table.cell(dash, 2,11, daily_loss_block ? "KILL" : "ok", bgcolor=odd_bg,
+         text_color = f_bool_color(daily_loss_block))
+
+    // Row 12 — Consecutive losses / persistence
+    table.cell(dash, 0,12, "Streaks", bgcolor=eve_bg, text_color=color.silver)
+    table.cell(dash, 1,12, "L:" + str.tostring(consec_losses) + " TI:" + str.tostring(tox_streak),
+         bgcolor=eve_bg, text_color=color.white)
+    table.cell(dash, 2,12, (trip_consec or trip_persist) ? "TRIP" : "ok", bgcolor=eve_bg,
+         text_color = f_bool_color(trip_consec or trip_persist))
+
+    // Row 13 — Suspension / leverage
+    bars_left = math.max(0, suspend_until_bar - bar_index)
+    table.cell(dash, 0,13, "Suspended", bgcolor=odd_bg, text_color=color.silver)
+    table.cell(dash, 1,13, str.tostring(bars_left) + " bars", bgcolor=odd_bg, text_color=color.white)
+    table.cell(dash, 2,13, suspended ? "OFF" : "ON", bgcolor=odd_bg,
+         text_color = suspended ? color.red : color.lime)
+
+    // Row 14 — Position state
+    table.cell(dash, 0,14, "Position", bgcolor=eve_bg, text_color=color.silver)
+    pos_txt = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT"
+    table.cell(dash, 1,14, pos_txt + " " + str.tostring(strategy.position_size, "#0.####"),
+         bgcolor=eve_bg, text_color=color.white)
+    table.cell(dash, 2,14, "lev " + str.tostring(leverage_now, "#0.00") + "x",
+         bgcolor=eve_bg, text_color = leverage_ok ? color.silver : color.red)
+
+    // Row 15 — Recommendation summary
+    table.cell(dash, 0,15, "Action", bgcolor=hdr_bg, text_color=color.white)
+    table.cell(dash, 1,15, recommendation, bgcolor=hdr_bg, text_color=rec_color, text_size=size.normal)
+    table.cell(dash, 2,15, str.tostring(strategy.netprofit, "+#;-#"), bgcolor=hdr_bg,
+         text_color = strategy.netprofit >= 0.0 ? color.lime : color.red)
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 20 — PLOTS
+// ════════════════════════════════════════════════════════════════════════════
+plot(plot_ti_pane ? ti : na, "Toxicity Index", color=color.purple, linewidth=2, display=display.data_window)
+plot(plot_ti_pane ? ti_thr_adaptive : na, "TI threshold (adaptive)", color=color.red, style=plot.style_stepline, display=display.data_window)
+plot(vpin,        "VPIN",        color=color.aqua,    display=display.data_window)
+plot(vpin_z_raw,  "VPIN z",      color=color.teal,    display=display.data_window)
+plot(fti,         "FTI",         color=color.orange,  display=display.data_window)
+plot(ofi_smooth,  "OFI smooth",  color=color.yellow,  display=display.data_window)
+plot(pin_v,       "PIN proxy",   color=color.fuchsia, display=display.data_window)
+plot(cascade,     "Cascade",     color=color.red,     display=display.data_window)
+plot(fund_z,      "Funding z",   color=color.silver,  display=display.data_window)
+
+bgcolor(trade_block ? color.new(color.red, 88) : na, title="Trade-block tint")
+bgcolor(anomaly    ? color.new(color.yellow, 75) : na, title="Anomaly tint")
+
+plotshape(go_long,  title="Long signal",  style=shape.triangleup,   location=location.belowbar, size=size.tiny, color=color.lime)
+plotshape(go_short, title="Short signal", style=shape.triangledown, location=location.abovebar, size=size.tiny, color=color.fuchsia)
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 21 — ALERTS
+// ════════════════════════════════════════════════════════════════════════════
+alertcondition(ti >= ti_thr_adaptive,
+     title="TI ≥ adaptive threshold",
+     message='{"event":"TI_HIGH","ti":{{plot("Toxicity Index")}},"threshold":{{plot("TI threshold (adaptive)")}},"symbol":"{{ticker}}","time":"{{time}}"}')
+alertcondition(anomaly,
+     title="Toxicity anomaly (z>3σ)",
+     message='{"event":"TI_ANOMALY","ti_z":{{plot("Toxicity Index")}},"symbol":"{{ticker}}","time":"{{time}}"}')
+alertcondition(trip_consec or trip_persist,
+     title="Circuit breaker tripped",
+     message='{"event":"CIRCUIT_BREAKER","symbol":"{{ticker}}","time":"{{time}}"}')
+alertcondition(go_long,  title="Long entry",  message='{"event":"ENTRY","side":"LONG","symbol":"{{ticker}}","price":{{close}},"time":"{{time}}"}')
+alertcondition(go_short, title="Short entry", message='{"event":"ENTRY","side":"SHORT","symbol":"{{ticker}}","price":{{close}},"time":"{{time}}"}')
+alertcondition(daily_loss_block, title="Daily loss kill switch", message='{"event":"DAILY_LOSS_KILL","pnl_pct":{{plot("Toxicity Index")}},"symbol":"{{ticker}}","time":"{{time}}"}')
+
+// ════════════════════════════════════════════════════════════════════════════
+// END OF FILE
+// ════════════════════════════════════════════════════════════════════════════
